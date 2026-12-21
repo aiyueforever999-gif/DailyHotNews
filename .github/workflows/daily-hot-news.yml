@@ -32,12 +32,20 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: 运行单元测试
+        run: python -m unittest discover -s tests -v
+
       - name: 运行脚本
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
           GITHUB_PAGES_URL: ${{ vars.GITHUB_PAGES_URL }}
-        run: python daily_hot_news.py
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            python daily_hot_news.py --no-push
+          else
+            python daily_hot_news.py
+          fi
 
       - name: 提交生成的文件
         run: |
