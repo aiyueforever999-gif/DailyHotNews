@@ -5,11 +5,15 @@
 调用 36 氪、百度、抖音三个热榜接口，生成静态 HTML 日报页面及 JSON 数据。
 """
 
+import argparse
 import json
+import time
+import urllib.error
 import os
 import urllib.request
 import urllib.parse
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 # ============================================================
@@ -18,6 +22,9 @@ from datetime import datetime
 API_36KR = "https://api.iyuns.com/api/hot36kr"
 API_BAIDU = "https://api.iyuns.com/api/baiduhot"
 API_DOUYIN = "https://api.iyuns.com/api/douyinhot"
+API_36KR_OFFICIAL = "https://openclaw.36krcdn.com/media/hotlist/{date}/24h_hot_list.json"
+NEWSNOW_API = "https://newsnow.busiyi.world/api/s?id={source}"
+SOURCES = ("36氪", "百度", "抖音")
 
 OUTPUT_HTML_DIR = "html"
 OUTPUT_DATA_DIR = "data"
@@ -26,30 +33,30 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 # Server酱推送配置（免费版每天限额通常够用）
 # 1. 访问 https://sct.ftqq.com/ 用 GitHub 账号登录
-# 2. 获取 SendKey，填入下方或设置环境变量 SERVERCHAN_SENDKEY
-SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "SCT339556TpyiiJVS5IuBEXSoeFvMLkoaq")
+# 2. 获取 SendKey，仅通过环境变量 SERVERCHAN_SENDKEY 注入，不要写入代码
+SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY", "").strip()
 SERVERCHAN_API = "https://sctapi.ftqq.com/{sendkey}.send"
 
 # 企业微信机器人推送配置
 # 1. 在企业微信群聊中，点击右上角「群设置」→「添加群机器人」→「新建机器人」
-# 2. 复制 Webhook Key，填入下方或设置环境变量 WECHAT_WEBHOOK_KEY
-WECHAT_WEBHOOK_KEY = os.environ.get("WECHAT_WEBHOOK_KEY", "01e35f3c-f51d-4e5b-b0d1-9853964b41d5")
+# 2. 复制 Webhook Key，仅通过环境变量 WECHAT_WEBHOOK_KEY 注入，不要写入代码
+WECHAT_WEBHOOK_KEY = os.environ.get("WECHAT_WEBHOOK_KEY", "").strip()
 WECHAT_WEBHOOK_API = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
 
 # GitHub Pages 地址前缀（用于生成可点击的日报链接）
-# 格式: https://<用户名>.github.io/<仓库名>/html/
+# 格式: https://<用户名>.github.io/<仓库名>/
 # 在 GitHub Actions 中会自动从 GITHUB_REPOSITORY 环境变量推断
 _GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "")
 if _GITHUB_REPO:
     _OWNER, _REPO = _GITHUB_REPO.split("/", 1)
-    _AUTO_PAGES_URL = f"https://{_OWNER}.github.io/{_REPO}/html/"
+    _AUTO_PAGES_URL = f"https://{_OWNER}.github.io/{_REPO}/"
 else:
     _AUTO_PAGES_URL = ""
 
 # 优先使用显式配置的环境变量，若为空则使用自动推断的地址
 _GITHUB_PAGES_URL_ENV = os.environ.get("GITHUB_PAGES_URL", "")
 if _GITHUB_PAGES_URL_ENV:
-    GITHUB_PAGES_URL = _GITHUB_PAGES_URL_ENV
+    GITHUB_PAGES_URL = _GITHUB_PAGES_URL_ENV.rstrip("/") + "/"
 else:
     GITHUB_PAGES_URL = _AUTO_PAGES_URL
 
@@ -58,14 +65,94 @@ else:
 # 网络请求
 # ============================================================
 def fetch_json(url: str) -> dict:
-    """GET 请求并返回 JSON 数据"""
+    """GET JSON；只对瞬时网络/服务故障进行有限重试。"""
     req = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT},
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
-        return json.loads(data.decode("utf-8"))
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(result, dict):
+                    raise ValueError("响应不是 JSON 对象")
+                return result
+        except urllib.error.HTTPError as exc:
+            if attempt or exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt:
+                raise
+        time.sleep(1)
+    raise RuntimeError("请求失败")
+
+
+def text_value(value) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def valid_url(value) -> str:
+    url = text_value(value)
+    parsed = urllib.parse.urlsplit(url)
+    return url if parsed.scheme in ("http", "https") and parsed.netloc else ""
+
+
+def check_items(items, source: str) -> list:
+    if not isinstance(items, list):
+        raise ValueError("热榜数据不是列表")
+    cleaned = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = text_value(item.get("title"))
+        if not title:
+            continue
+        cleaned.append({
+            "source": source,
+            "rank": item.get("rank") or len(cleaned) + 1,
+            "title": title,
+            "hot_value": text_value(item.get("hot_value")),
+            "url": valid_url(item.get("url")),
+            "image": valid_url(item.get("image")),
+            "summary": text_value(item.get("summary")),
+        })
+    if not cleaned:
+        raise ValueError("热榜无有效条目")
+    return cleaned
+
+
+def normalize_official_36kr(response: dict, today: str) -> list:
+    if response.get("date") != today:
+        raise ValueError("36氪官方数据日期不匹配")
+    raw = response.get("data")
+    if not isinstance(raw, list):
+        raise ValueError("36氪官方响应缺少 data 列表")
+    return check_items([
+        {
+            "rank": item.get("rank"),
+            "title": item.get("title"),
+            "url": item.get("url"),
+            "summary": f"作者：{item.get('author')}" if item.get("author") else "",
+        }
+        for item in raw if isinstance(item, dict)
+    ], "36氪")
+
+
+def normalize_newsnow(response: dict, source: str) -> list:
+    if response.get("status") not in ("success", "cache"):
+        raise ValueError("备用接口未返回成功状态")
+    raw = response.get("items")
+    if not isinstance(raw, list):
+        raise ValueError("备用接口缺少 items 列表")
+    return check_items([
+        {
+            "rank": i,
+            "title": item.get("title"),
+            "url": item.get("url") or item.get("mobileUrl"),
+        }
+        for i, item in enumerate(raw, 1) if isinstance(item, dict)
+    ], source)
 
 
 # ============================================================
@@ -149,28 +236,44 @@ def normalize_douyin(raw_data: list) -> list:
     return result
 
 
-def fetch_and_normalize() -> dict:
-    """获取三个来源数据并统一格式"""
-    print("[1/3] 正在获取 36 氪热榜...")
-    kr_data = fetch_json(API_36KR).get("data", [])
-    kr_clean = normalize_36kr(kr_data)
-    print(f"      OK 获取 {len(kr_clean)} 条")
-
-    print("[2/3] 正在获取百度热搜...")
-    baidu_data = fetch_json(API_BAIDU).get("data", [])
-    baidu_clean = normalize_baidu(baidu_data)
-    print(f"      OK 获取 {len(baidu_clean)} 条")
-
-    print("[3/3] 正在获取抖音热榜...")
-    douyin_data = fetch_json(API_DOUYIN).get("data", [])
-    douyin_clean = normalize_douyin(douyin_data)
-    print(f"      OK 获取 {len(douyin_clean)} 条")
-
-    return {
-        "36氪": kr_clean,
-        "百度": baidu_clean,
-        "抖音": douyin_clean,
+def fetch_and_normalize(today: str | None = None) -> dict:
+    """各平台独立采集，自动切换数据源；全部失败时不生成虚假日报。"""
+    today = today or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    providers = {
+        "36氪": [
+            ("36氪官方热榜", lambda: normalize_official_36kr(
+                fetch_json(API_36KR_OFFICIAL.format(date=today)), today)),
+            ("原采集接口", lambda: check_items(normalize_36kr(
+                fetch_json(API_36KR).get("data", [])), "36氪")),
+        ],
+        "百度": [
+            ("NewsNow", lambda: normalize_newsnow(
+                fetch_json(NEWSNOW_API.format(source="baidu")), "百度")),
+            ("原采集接口", lambda: check_items(normalize_baidu(
+                fetch_json(API_BAIDU).get("data", [])), "百度")),
+        ],
+        "抖音": [
+            ("NewsNow", lambda: normalize_newsnow(
+                fetch_json(NEWSNOW_API.format(source="douyin")), "抖音")),
+            ("原采集接口", lambda: check_items(normalize_douyin(
+                fetch_json(API_DOUYIN).get("data", [])), "抖音")),
+        ],
     }
+    data = {}
+    for source, attempts in providers.items():
+        data[source] = []
+        for label, fetch in attempts:
+            try:
+                data[source] = fetch()
+                print(f"[采集] {source} / {label}: 成功，{len(data[source])} 条")
+                break
+            except Exception as exc:
+                print(f"[采集] {source} / {label}: {type(exc).__name__}: {exc}")
+        if not data[source]:
+            print(f"[采集] {source}: 暂不可用")
+    if not any(data.values()):
+        raise RuntimeError("所有热榜数据源均不可用；不生成、不推送空日报")
+    return data
 
 
 # ============================================================
@@ -187,6 +290,7 @@ def push_wechat(title: str, data: dict, html_url: str = "") -> bool:
     for name in ["36氪", "百度", "抖音"]:
         items = data.get(name, [])
         if not items:
+            lines.append(f"🔹 {name}：本次未能获取数据")
             continue
         lines.append(f"**🔹 {name} 热榜 Top 10**")
         for item in items[:10]:
@@ -225,10 +329,10 @@ def push_wechat(title: str, data: dict, html_url: str = "") -> bool:
                 print("[推送] 企业微信 推送成功")
                 return True
             else:
-                print(f"[推送] 企业微信 推送失败: {result}")
+                print("[推送] 企业微信 推送失败")
                 return False
     except Exception as e:
-        print(f"[推送] 企业微信 异常: {e}")
+        print(f"[推送] 企业微信 异常: {type(e).__name__}")
         return False
 
 
@@ -246,6 +350,7 @@ def push_serverchan(title: str, data: dict) -> bool:
     for name in ["36氪", "百度", "抖音"]:
         items = data.get(name, [])
         if not items:
+            lines.append(f"🔹 {name}：本次未能获取数据")
             continue
         lines.append(f"🔹 <b>{name}</b> 热榜 Top 10")
         for item in items[:10]:
@@ -271,10 +376,10 @@ def push_serverchan(title: str, data: dict) -> bool:
                 print("[推送] Server酱 推送成功")
                 return True
             else:
-                print(f"[推送] Server酱 推送失败: {result}")
+                print("[推送] Server酱 推送失败")
                 return False
     except Exception as e:
-        print(f"[推送] Server酱 异常: {e}")
+        print(f"[推送] Server酱 异常: {type(e).__name__}")
         return False
 
 
@@ -571,6 +676,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <h1>每日热榜日报</h1>
         <div class="date">{{date_str}}</div>
         <div class="meta">数据来源：36 氪 · 百度热搜 · 抖音热榜</div>
+        {{coverage_notice}}
     </header>
 
     <main class="container">
@@ -649,7 +755,7 @@ def build_card(item: dict) -> str:
 
     image = item.get("image", "")
     if image:
-        image_html = f'<img class="card-image" src="{image}" alt="" loading="lazy">'
+        image_html = f'<img class="card-image" src="{escape_html(image)}" alt="" loading="lazy">'
     else:
         image_html = ""
 
@@ -704,7 +810,9 @@ def generate_html(data: dict, date_str: str) -> str:
             tab_index += 1
 
     title = f"{date_str} 每日热榜日报"
-    return HTML_TEMPLATE.replace("{{title}}", title) \
+    missing = [name for name in SOURCES if not data.get(name)]
+    notice = ('<div class="meta">本次暂未获取：' + escape_html("、".join(missing)) + '</div>') if missing else ""
+    return HTML_TEMPLATE.replace("{{coverage_notice}}", notice).replace("{{title}}", title) \
                         .replace("{{date_str}}", date_str) \
                         .replace("{{tab_buttons}}", tab_buttons) \
                         .replace("{{tab_contents}}", tab_contents)
@@ -714,11 +822,14 @@ def generate_html(data: dict, date_str: str) -> str:
 # 主流程
 # ============================================================
 def main():
-    today = datetime.now().strftime("%Y-%m-%d")
+    parser = argparse.ArgumentParser(description="每日热榜日报生成器")
+    parser.add_argument("--no-push", action="store_true", help="只生成日报，不发送通知")
+    args = parser.parse_args()
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
     print(f"===== 每日热榜日报生成器 [{today}] =====\n")
 
     # 1. 获取并清洗数据
-    data = fetch_and_normalize()
+    data = fetch_and_normalize(today)
 
     # 2. 保存 JSON
     os.makedirs(OUTPUT_DATA_DIR, exist_ok=True)
@@ -740,11 +851,12 @@ def main():
     if GITHUB_PAGES_URL:
         html_url = f"{GITHUB_PAGES_URL}{today}-%E7%83%AD%E6%A6%9C%E6%97%A5%E6%8A%A5.html"
 
-    # 5. 推送到微信（Server酱）
-    push_serverchan(f"{today} 每日热榜日报", data)
-
-    # 6. 推送到企业微信
-    push_wechat(f"{today} 每日热榜日报", data, html_url)
+    # 5–6. 推送；本地验证禁止对外发送。
+    if not args.no_push:
+        push_serverchan(f"{today} 每日热榜日报", data)
+        push_wechat(f"{today} 每日热榜日报", data, html_url)
+    else:
+        print("[推送] 测试模式：不发送通知")
 
     # 7. 统计
     total = sum(len(v) for v in data.values())
